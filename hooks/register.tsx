@@ -11,13 +11,19 @@ const isPaused = atom({ plugin: 'prompt-queue', key: 'isPaused' } as const, fals
 // version or emptying the box removes them; null when no edit is open.
 const held = atom({ plugin: 'prompt-queue', key: 'held' } as const, null as string[] | null)
 // What the main turn ended waiting on: each background task's type, whose result wakes the
-// main loop, or 'answer' when it stopped for the person. The queue waits for the next turn
-// to end without any. Empty otherwise.
+// main loop, 'timer' for a wait the agent set (a sleep, a one-shot wakeup), or 'answer' when
+// it stopped for the person. The queue waits for the next turn to end without any. Empty otherwise.
 const waitingOn = atom({ plugin: 'prompt-queue', key: 'waitingOn' } as const, [] as string[])
 
 // Background work that answers to the main loop. A shell or a monitor may run for good (a
 // dev server), so the queue does not wait for those.
 const BLOCKING = ['subagent', 'workflow']
+// A shell or a monitor that sleeps is the agent waiting, as asked to: when it exits, its
+// result wakes the main loop. One looping for good (while true) is not.
+const SLEEPS = /(?:^|[;&|(!{]|\b(?:do|then|else))\s*sleep\s/
+const FOREVER = /\bwhile\s+(?:true|:|\[\s*1\s*\])\s*;?\s*do\b/
+// What >> sends on without: a wait it can cut short.
+const SKIPPABLE = ['answer', 'timer']
 const ACTIVE = ['pending', 'running', 'waiting']
 // How long no subagent may be active, with no turn begun, before the queue stops waiting.
 const GRACE_POLLS = 4
@@ -101,9 +107,9 @@ function waitsFor(types: string[]): string {
     return n === 0 ? [] : [`${n} ${noun}${n === 1 ? '' : 's'}`]
   }
 
-  const work = [...count('subagent', 'background agent'), ...count('workflow', 'workflow')].join(' and ')
+  const work = [...count('subagent', 'background agent'), ...count('workflow', 'workflow'), ...count('timer', 'timer')].join(' and ')
 
-  return types.includes('answer') ? 'your answer, >> sends on' : work
+  return types.includes('answer') ? 'your answer, >> sends on' : types.includes('timer') ? `${work}, >> sends on` : work
 }
 
 // A subagent can end without waking the main loop (stopped from /tasks): once none has been
@@ -125,6 +131,10 @@ async function releaseIfDone($: EngineInterface) {
   await update($, waitingOn, () => [])
   await update($, isBusy, () => false)
   sendLater($)
+}
+
+function isWait(command: string): boolean {
+  return SLEEPS.test(command) && !FOREVER.test(command)
 }
 
 async function syncDraft($: EngineInterface) {
@@ -281,12 +291,14 @@ async function runCommand($: EngineInterface, run: { command: string; args: stri
 
 // A bare >> resumes a paused queue, opens a waiting one for editing, and otherwise shows usage.
 async function resume($: EngineInterface) {
-  if ((await read($, waitingOn)).includes('answer')) {
+  const waits = await read($, waitingOn)
+  const skipped = SKIPPABLE.find(t => waits.includes(t))
+  if (skipped !== undefined) {
     await update($, waitingOn, () => [])
     await update($, isBusy, () => false)
     sendLater($)
 
-    return 'Sending on without waiting for an answer'
+    return `Sending on without waiting for ${skipped === 'answer' ? 'an answer' : 'the timer'}`
   }
   if (!(await read($, isPaused))) {
     const isWaiting = (await read($, queue)).length > 0 || (await read($, held)) !== null
@@ -525,7 +537,13 @@ export const register: Register = on => {
   })
 
   on('classic.Stop', async ($, e, next) => {
-    inFlight = (e.background_tasks ?? []).map(t => t.type).filter(type => BLOCKING.includes(type))
+    const tasks = e.background_tasks ?? []
+    const sleeps = tasks.filter(t => (t.type === 'shell' || t.type === 'monitor') && isWait(t.command ?? ''))
+    const wakeups = (e.session_crons ?? []).filter(c => !c.recurring)
+    inFlight = [
+      ...tasks.map(t => t.type).filter(type => BLOCKING.includes(type)),
+      ...[...sleeps, ...wakeups].map(() => 'timer'),
+    ]
 
     return next(e)
   })

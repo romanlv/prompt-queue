@@ -104,18 +104,20 @@ async function session($: Engine, on: On, initialBox = '') {
     await clock.advance(250)
   }
   // A main turn that ends with background work in flight: the host's Stop lists it first.
-  const turnEndWith = async (...types: string[]) => {
-    const tasks = types.map((type, i) => ({ id: `b${i}`, type, status: 'running', description: type }))
-    await $.classic.Stop({ stop_hook_active: false, background_tasks: tasks, session_crons: [] } as never)
+  const turnEndWith = async (...types: (string | { type: string; command: string })[]) => {
+    const tasks = types.map((t, i) => (typeof t === 'string' ? { type: t } : t)).map((t, i) => ({ id: `b${i}`, status: 'running', description: t.type, ...t }))
+    await $.classic.Stop({ stop_hook_active: false, background_tasks: tasks, session_crons: crons.splice(0) } as never)
     await turnEnd()
   }
+  // The session's scheduled wakeups, as the next Stop lists them.
+  const crons: { id: string; schedule: string; recurring: boolean; prompt: string }[] = []
   // A tool the main loop calls mid-turn, answered as tools.answer says.
   const toolCall = async (tool: string, answer: Record<string, unknown>) => {
     tools.answer = answer
     await $.tool.call({ tool, tool_use_id: 'u1' } as never)
   }
   const advance = (ms: number) => clock.advance(ms)
-  return { toolCall, agents, turnEndWith, entered, filled, decorated, ran, commands, toasts, type, setBox, setBoxQuietly, advance, boxText, turnStart, turnEnd }
+  return { toolCall, agents, crons, turnEndWith, entered, filled, decorated, ran, commands, toasts, type, setBox, setBoxQuietly, advance, boxText, turnStart, turnEnd }
 }
 
 test('>> with nothing running sends at once', async ($, on) => {
@@ -189,7 +191,57 @@ test('a background shell or monitor does not hold the queue', async ($, on) => {
   const s = await session($, on)
   await s.turnStart()
   await s.type('>> NEXT')
-  await s.turnEndWith('shell', 'monitor')
+  await s.turnEndWith('shell', 'monitor', { type: 'shell', command: 'npm run dev' }, { type: 'monitor', command: 'tail -f log | grep --line-buffered ERROR' })
+  expect(s.entered).toEqual(['NEXT'])
+})
+
+test('a turn the agent ends sleeping, as asked to wait, holds the queue until the turn it wakes ends', async ($, on) => {
+  const s = await session($, on)
+  const commands = ['sleep 300', 'sleep 300 && echo done', 'until [ -f done ]; do sleep 5; done']
+  await s.turnStart()
+  for (const [i, command] of commands.entries()) {
+    await s.type(`>> NEXT${i}`)
+    await s.turnEndWith({ type: command.startsWith('until') ? 'monitor' : 'shell', command })
+    await s.advance(5000)
+    expect(s.entered).toEqual(commands.slice(0, i).map((_, j) => `NEXT${j}`))
+    // The wait's end wakes the main loop; that turn ends with nothing in flight.
+    await s.turnStart()
+    await s.turnEndWith()
+    expect(s.entered).toEqual(commands.slice(0, i + 1).map((_, j) => `NEXT${j}`))
+    await s.turnStart()
+  }
+})
+
+test('a loop that sleeps for good does not hold the queue', async ($, on) => {
+  const s = await session($, on)
+  await s.turnStart()
+  await s.type('>> NEXT')
+  await s.turnEndWith({ type: 'monitor', command: 'while true; do curl -s localhost:3000/health; sleep 10; done' })
+  expect(s.entered).toEqual(['NEXT'])
+})
+
+test('a one-shot wakeup holds the queue; a recurring one does not', async ($, on) => {
+  const s = await session($, on)
+  await s.turnStart()
+  await s.type('>> NEXT')
+  s.crons.push({ id: 'c1', schedule: '5 12 24 11 *', recurring: false, prompt: 'check again' })
+  await s.turnEndWith()
+  await s.advance(5000)
+  expect(s.entered).toEqual([])
+  await s.turnStart()
+  s.crons.push({ id: 'c2', schedule: '*/5 * * * *', recurring: true, prompt: '/loop' })
+  await s.turnEndWith()
+  expect(s.entered).toEqual(['NEXT'])
+})
+
+test('>> sends on a queue held for a timer, and the band says it waits for one', async ($, on) => {
+  const s = await session($, on)
+  const band = await $.ui.mount({ plugin: 'prompt-queue', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isWorking: false } as never })
+  await s.turnStart()
+  await s.type('>> NEXT')
+  await s.turnEndWith({ type: 'shell', command: 'sleep 300' })
+  expect(await band.find({ text: /waiting for 1 timer, >> sends on/ })).toBeDefined()
+  await s.type('>>')
   expect(s.entered).toEqual(['NEXT'])
 })
 
